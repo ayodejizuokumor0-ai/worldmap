@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<!--
+  ============================================================
+  WORLD MAP — INTERACTIVE REGION EXPLORER
+  ============================================================
+  WHAT THIS FILE IS:
+  A single HTML file that runs a full interactive world map
+  in any web browser. No server required to open locally.
+  To make it public, upload to GitHub Pages (see SOP doc).
+
+  HOW IT WORKS (big picture):
+  1. HTML builds the page structure (panels, sidebar, header)
+  2. CSS styles everything (colors, fonts, layout)
+  3. Leaflet.js (a free map library) draws the zoomable map
+  4. GeoJSON data defines country border shapes as coordinates
+  5. JavaScript connects it all — loads shapes, handles clicks,
+     shows data in the sidebar
+
+  FILE DEPENDENCIES:
+  - Leaflet CSS + JS loaded from CDN (internet required)
+  - GeoJSON loaded from GitHub (internet required)
+  - Google Fonts loaded from CDN (internet required)
+  - Your brother's custom GeoJSON: swap the fetch() URL below
+  ============================================================
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <!-- Makes the page scale correctly on phones/tablets -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>World Map Explorer</title>
+
+  <!--
+    LEAFLET CSS — styles the map tiles, zoom buttons, popups
+    CDN = Content Delivery Network. Instead of hosting this
+    file yourself, you load it from Leaflet's servers.
+    Think of it like importing a library in Python: import leaflet
+  -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css"/>
+
+  <!--
+    GOOGLE FONTS — loads two custom typefaces
+    Bebas Neue = the bold display font for headings
+    IBM Plex Mono = the monospace font for data/labels
+  -->
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=IBM+Plex+Mono:wght@300;400;500&display=swap" rel="stylesheet">
+
+  <style>
+    /*
+      ── CSS VARIABLES ──────────────────────────────────────
+      Think of these like constants at the top of a script.
+      Instead of typing #0a0c0f everywhere, you write var(--bg)
+      Change a variable once and it updates everywhere.
+    */
+    :root {
+      --bg:       #0a0c0f;   /* main background — very dark navy */
+      --panel:    #111318;   /* sidebar/header background */
+      --border:   #1e2330;   /* subtle borders between sections */
+      --accent:   #c8f03c;   /* bright lime green — primary highlight */
+      --accent2:  #3cf0c8;   /* teal — secondary highlight */
+      --text:     #e8eaf0;   /* main readable text */
+      --muted:    #555d70;   /* dimmed labels and secondary text */
+      --hover:    rgba(200, 240, 60, 0.08); /* very faint green on hover */
+    }
+
+    /* Reset browser defaults — every browser adds margin/padding by default */
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    /*
+      BODY = the full page container
+      display: flex + flex-direction: column = stack header on top of content
+      height: 100vh = exactly the full browser window height
+      overflow: hidden = no scrollbars on the outer page
+    */
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'IBM Plex Mono', monospace;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* ── HEADER BAR ── top strip with title and status */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 24px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      z-index: 1000;    /* sits above the map layer */
+      flex-shrink: 0;   /* never shrinks when window is small */
+    }
+
+    /* Logo text styling */
+    .logo {
+      font-family: 'Bebas Neue', sans-serif;
+      font-size: 22px;
+      letter-spacing: 3px;
+      color: var(--accent);
+    }
+    .logo span { color: var(--text); }
+
+    /* Small uppercase label text in the header */
+    .header-meta {
+      font-size: 10px;
+      color: var(--muted);
+      letter-spacing: 2px;
+      text-transform: uppercase;
+    }
+
+    /* The blinking green dot — shows the map is "live" */
+    .status-dot {
+      width: 6px; height: 6px;
+      background: var(--accent);
+      border-radius: 50%;
+      display: inline-block;
+      margin-right: 8px;
+      animation: pulse 2s infinite; /* references @keyframes pulse below */
+    }
+
+    /* Defines the pulse animation — fades in and out */
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50%       { opacity: 0.3; }
+    }
+
+    /*
+      MAIN = the area below the header
+      flex: 1 = takes all remaining vertical space
+      display: flex = puts map and sidebar side by side (row direction)
+    */
+    .main {
+      display: flex;
+      flex: 1;
+      overflow: hidden;
+    }
+
+    /* MAP CONTAINER — takes all space not used by sidebar */
+    #map {
+      flex: 1;
+      background: #0d1117;
+    }
+
+    /* SIDEBAR — fixed 300px wide panel on the right */
+    .sidebar {
+      width: 300px;
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      flex-shrink: 0; /* never shrinks */
+    }
+
+    .sidebar-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      font-size: 10px;
+      letter-spacing: 3px;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    /* Scrollable area inside sidebar for country data */
+    .sidebar-content {
+      flex: 1;
+      overflow-y: auto; /* scroll if content is taller than panel */
+      padding: 0;
+    }
+
+    /* Custom scrollbar styling (Chrome/Edge) */
+    .sidebar-content::-webkit-scrollbar { width: 3px; }
+    .sidebar-content::-webkit-scrollbar-track { background: transparent; }
+    .sidebar-content::-webkit-scrollbar-thumb { background: var(--border); }
+
+    /* Shown when no country is selected yet */
+    .empty-state {
+      padding: 40px 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 11px;
+      line-height: 1.8;
+    }
+    .empty-state .icon { font-size: 32px; margin-bottom: 16px; opacity: 0.4; }
+
+    /* Country name display in sidebar */
+    .country-name {
+      font-family: 'Bebas Neue', sans-serif;
+      font-size: 28px;
+      letter-spacing: 2px;
+      padding: 20px 20px 4px;
+      color: var(--accent);
+      line-height: 1;
+    }
+
+    /* ISO code below country name */
+    .country-code {
+      padding: 0 20px 16px;
+      font-size: 10px;
+      color: var(--muted);
+      letter-spacing: 3px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    /* Generic info block used throughout sidebar */
+    .info-block {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    /* Small uppercase label above a value */
+    .info-label {
+      font-size: 9px;
+      letter-spacing: 3px;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .info-value {
+      font-size: 13px;
+      color: var(--text);
+      line-height: 1.6;
+    }
+
+    /* Tag chips — small pills for categorization */
+    .tag-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+    .tag {
+      background: var(--border);
+      border: 1px solid #2a3040;
+      padding: 3px 10px;
+      font-size: 10px;
+      letter-spacing: 1px;
+      color: var(--text);
+      border-radius: 2px;
+    }
+    /* Accent version of tag — highlighted green */
+    .tag.accent {
+      background: rgba(200, 240, 60, 0.1);
+      border-color: rgba(200, 240, 60, 0.3);
+      color: var(--accent);
+    }
+
+    /* Each row showing a factor name + value in sidebar */
+    .factor-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 20px;
+      border-bottom: 1px solid #161a24;
+      font-size: 11px;
+      transition: background 0.15s;
+    }
+    .factor-row:hover { background: var(--hover); }
+    .factor-name  { color: var(--muted); letter-spacing: 1px; }
+    .factor-value { color: var(--text); font-weight: 500; }
+
+    /* Small label above a group of factor rows */
+    .factors-section-label {
+      padding: 14px 20px 6px;
+      font-size: 9px;
+      letter-spacing: 3px;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    /*
+      ── LEAFLET OVERRIDES ──────────────────────────────────
+      Leaflet has its own CSS. We override specific parts
+      to match our dark theme.
+    */
+
+    /* Map tile background color */
+    .leaflet-container { background: #0d1117 !important; }
+
+    /*
+      This is the trick that makes map tiles dark:
+      invert(1) = flips all colors (white becomes black)
+      hue-rotate(180deg) = corrects the color shift from inverting
+      saturate(0.4) = desaturates so it doesn't look garish
+      brightness(0.6) = darkens slightly
+    */
+    .leaflet-tile {
+      filter: invert(1) hue-rotate(180deg) saturate(0.4) brightness(0.6);
+    }
+
+    /* Override Leaflet's default white zoom buttons */
+    .leaflet-control-zoom a {
+      background: var(--panel) !important;
+      color: var(--text) !important;
+      border-color: var(--border) !important;
+      font-family: 'IBM Plex Mono', monospace !important;
+    }
+    .leaflet-control-zoom a:hover { background: var(--border) !important; }
+
+    /* Override Leaflet's default white popup bubble */
+    .leaflet-popup-content-wrapper {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 12px;
+      box-shadow: 0 8px 32px rgba(0,0,0,0.6);
+    }
+    .leaflet-popup-tip { background: var(--panel); }
+
+    /* Override tooltip (hover label on countries) */
+    .leaflet-tooltip {
+      background: var(--panel) !important;
+      border: 1px solid var(--border) !important;
+      color: var(--text) !important;
+      font-family: 'IBM Plex Mono', monospace !important;
+      font-size: 11px !important;
+      letter-spacing: 1px !important;
+      border-radius: 2px !important;
+      box-shadow: 0 4px 16px rgba(0,0,0,0.5) !important;
+      padding: 4px 10px !important;
+    }
+
+    /* Clear selection button */
+    .reset-btn {
+      margin: 16px 20px;
+      padding: 10px;
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-family: 'IBM Plex Mono', monospace;
+      font-size: 10px;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      cursor: pointer;
+      width: calc(100% - 40px);
+      transition: all 0.2s;
+    }
+    .reset-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* Bottom bar showing how many countries have been clicked */
+    .counter {
+      padding: 12px 20px;
+      font-size: 10px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+    }
+    .counter span { color: var(--accent2); }
+  </style>
+</head>
+<body>
+
+<!-- ── PAGE STRUCTURE ───────────────────────────────────────────────────── -->
+
+<!-- Top header bar -->
+<header>
+  <div class="logo">WORLD<span>MAP</span></div>
+  <div class="header-meta"><span class="status-dot"></span>Click any region to inspect</div>
+  <div class="header-meta">LEAFLET.JS + GEOJSON</div>
+</header>
+
+<!-- Main content area: map on left, sidebar on right -->
+<div class="main">
+
+  <!-- The map renders inside this div. Leaflet targets it by id="map" -->
+  <div id="map"></div>
+
+  <!-- Sidebar panel -->
+  <div class="sidebar">
+    <div class="sidebar-header">// region inspector</div>
+
+    <!-- This div gets filled dynamically by JavaScript when a country is clicked -->
+    <div class="sidebar-content" id="sidebar-content">
+      <div class="empty-state">
+        <div class="icon">◎</div>
+        No region selected.<br>Click any country<br>on the map.
+      </div>
+    </div>
+
+    <!-- Click counter at bottom of sidebar -->
+    <div class="counter">
+      <span>REGIONS INSPECTED</span>
+      <span id="selected-count">0</span>
+    </div>
+  </div>
+
+</div>
+
+<!--
+  LEAFLET JS — the actual map library
+  Must load AFTER the HTML so the #map div exists when Leaflet looks for it
+  CDN version — no download needed, loads from Leaflet's servers
+-->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+
+<script>
+/*
+  ════════════════════════════════════════════════════════════
+  SECTION 1: MAP INITIALIZATION
+  Creates the base map and loads the tile layer (background imagery)
+  ════════════════════════════════════════════════════════════
+*/
+
+const map = L.map('map', {
+  center: [20, 10],   // [latitude, longitude] — centers map on Africa/Europe
+  zoom: 2,            // starting zoom level (2 = full world visible)
+  minZoom: 2,         // prevents zooming out past full world
+  maxZoom: 8,         // prevents zooming in too far (tiles get blurry)
+  zoomControl: true,  // show the +/- zoom buttons
+});
+
+/*
+  TILE LAYER — the background map imagery
+  OpenStreetMap is free with no API key required.
+  {s} = subdomain (load balancing across servers)
+  {z} = zoom level
+  {x}{y} = tile coordinates (the map is divided into a grid of tiles)
+  We then apply CSS filter to make it dark (see .leaflet-tile in CSS above)
+*/
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '© OpenStreetMap contributors'
+}).addTo(map);
+
+
+/*
+  ════════════════════════════════════════════════════════════
+  SECTION 2: YOUR DATA
+  This is where you define what each country belongs to
+  and what factors describe it.
+
+  HOW TO ADD YOUR BROTHER'S REGIONS:
+  - Find the ISO 3-letter code for a country (google "ISO 3166 country codes")
+  - Add it to culturalData with your chosen cluster and factors
+  - Add the cluster to clusterColors with a hex color
+
+  ISO CODE EXAMPLES:
+  USA, CAN, MEX, BRA, ARG, NGA, KEN, ZAF, CHN, IND, JPN, AUS
+  ════════════════════════════════════════════════════════════
+*/
+
+// Each country is keyed by its ISO 3-letter code
+// You can add any fields you want — these are just the ones we chose
+const culturalData = {
+
+  // ── GERMANIC CORE ─────────────────────────────────────────
+  "DEU": { cluster: "Germanic Core", religion: "Protestant", language: "Germanic", geography: "Continental", institutional: "High", genetic: "Northwestern European" },
+  "NLD": { cluster: "Germanic Core", religion: "Protestant", language: "Germanic", geography: "Coastal",     institutional: "High", genetic: "Northwestern European" },
+  "AUT": { cluster: "Germanic Core", religion: "Catholic",   language: "Germanic", geography: "Alpine",      institutional: "High", genetic: "Central European" },
+  "CHE": { cluster: "Germanic Core", religion: "Mixed",      language: "Germanic/Romance", geography: "Alpine", institutional: "High", genetic: "Central European" },
+
+  // ── SCANDINAVIAN ──────────────────────────────────────────
+  "SWE": { cluster: "Scandinavian", religion: "Lutheran", language: "North Germanic", geography: "Nordic", institutional: "Very High", genetic: "Scandinavian" },
+  "NOR": { cluster: "Scandinavian", religion: "Lutheran", language: "North Germanic", geography: "Nordic", institutional: "Very High", genetic: "Scandinavian" },
+  "DNK": { cluster: "Scandinavian", religion: "Lutheran", language: "North Germanic", geography: "Nordic", institutional: "Very High", genetic: "Scandinavian" },
+  "FIN": { cluster: "Scandinavian", religion: "Lutheran", language: "Finno-Ugric",    geography: "Nordic", institutional: "Very High", genetic: "Scandinavian/Uralic" },
+  "ISL": { cluster: "Scandinavian", religion: "Lutheran", language: "North Germanic", geography: "Island", institutional: "Very High", genetic: "Scandinavian" },
+
+  // ── BRITISH ISLES ─────────────────────────────────────────
+  "GBR": { cluster: "British Isles", religion: "Anglican", language: "West Germanic", geography: "Island", institutional: "High", genetic: "Northwestern European" },
+  "IRL": { cluster: "British Isles", religion: "Catholic", language: "Celtic/Germanic", geography: "Island", institutional: "High", genetic: "Celtic" },
+
+  // ── LATIN CORE ────────────────────────────────────────────
+  "FRA": { cluster: "Latin Core", religion: "Catholic", language: "Romance",          geography: "Western",       institutional: "High",   genetic: "Western European" },
+  "ITA": { cluster: "Latin Core", religion: "Catholic", language: "Romance",          geography: "Mediterranean", institutional: "Medium", genetic: "Southern European" },
+  "BEL": { cluster: "Latin Core", religion: "Catholic", language: "Romance/Germanic", geography: "Continental",  institutional: "High",   genetic: "Northwestern European" },
+
+  // ── IBERIAN ───────────────────────────────────────────────
+  "ESP": { cluster: "Iberian", religion: "Catholic", language: "Romance", geography: "Atlantic/Mediterranean", institutional: "Medium", genetic: "Southern European" },
+  "PRT": { cluster: "Iberian", religion: "Catholic", language: "Romance", geography: "Atlantic",               institutional: "Medium", genetic: "Southern European" },
+
+  // ── SLAVIC WEST ───────────────────────────────────────────
+  "POL": { cluster: "Slavic West", religion: "Catholic", language: "Slavic", geography: "Eastern", institutional: "Medium",      genetic: "Eastern European" },
+  "CZE": { cluster: "Slavic West", religion: "Mixed",    language: "Slavic", geography: "Central", institutional: "Medium-High", genetic: "Central European" },
+  "SVK": { cluster: "Slavic West", religion: "Catholic", language: "Slavic", geography: "Central", institutional: "Medium",      genetic: "Central European" },
+  "SVN": { cluster: "Slavic West", religion: "Catholic", language: "Slavic", geography: "Alpine",  institutional: "High",        genetic: "Central European" },
+  "HRV": { cluster: "Slavic West", religion: "Catholic", language: "Slavic", geography: "Mediterranean", institutional: "Medium", genetic: "Southeastern European" },
+
+  // ── ORTHODOX EAST ─────────────────────────────────────────
+  "RUS": { cluster: "Orthodox East", religion: "Orthodox", language: "Slavic",   geography: "Continental", institutional: "Low",        genetic: "Eastern European/Siberian" },
+  "UKR": { cluster: "Orthodox East", religion: "Orthodox", language: "Slavic",   geography: "Eastern",     institutional: "Low-Medium", genetic: "Eastern European" },
+  "SRB": { cluster: "Orthodox East", religion: "Orthodox", language: "Slavic",   geography: "Balkan",      institutional: "Low-Medium", genetic: "Southeastern European" },
+  "BGR": { cluster: "Orthodox East", religion: "Orthodox", language: "Slavic",   geography: "Balkan",      institutional: "Low-Medium", genetic: "Southeastern European" },
+  "ROU": { cluster: "Orthodox East", religion: "Orthodox", language: "Romance",  geography: "Balkan",      institutional: "Low-Medium", genetic: "Southeastern European" },
+  "GRC": { cluster: "Orthodox East", religion: "Orthodox", language: "Hellenic", geography: "Mediterranean", institutional: "Medium",   genetic: "Southern European" },
+
+  // ── BALTIC FRINGE ─────────────────────────────────────────
+  "EST": { cluster: "Baltic Fringe", religion: "Lutheran", language: "Finno-Ugric", geography: "Baltic", institutional: "High",        genetic: "Scandinavian/Baltic" },
+  "LVA": { cluster: "Baltic Fringe", religion: "Mixed",    language: "Baltic",      geography: "Baltic", institutional: "Medium-High", genetic: "Baltic" },
+  "LTU": { cluster: "Baltic Fringe", religion: "Catholic", language: "Baltic",      geography: "Baltic", institutional: "Medium-High", genetic: "Baltic" },
+
+  /*
+    ── ADD YOUR BROTHER'S REGIONS HERE ──────────────────────
+    Example for Africa:
+    "NGA": { cluster: "West African Sahel", religion: "Mixed Islam/Christian", language: "Niger-Congo", geography: "Tropical Savanna", institutional: "Low", genetic: "West African" },
+    "GHA": { cluster: "West African Sahel", religion: "Mixed", language: "Niger-Congo", geography: "Coastal Tropical", institutional: "Medium", genetic: "West African" },
+  */
+};
+
+/*
+  CLUSTER COLORS
+  Maps cluster names → hex color codes
+  These colors are used to shade countries on the map
+  and to highlight the cluster tag in the sidebar.
+  Add new clusters here when your brother defines new regions.
+*/
+const clusterColors = {
+  "Germanic Core":   "#c8f03c",  // lime green
+  "Scandinavian":    "#3cf0c8",  // teal
+  "British Isles":   "#f0c83c",  // gold
+  "Latin Core":      "#f07c3c",  // orange
+  "Iberian":         "#f03c7c",  // pink
+  "Slavic West":     "#7c3cf0",  // purple
+  "Orthodox East":   "#3c7cf0",  // blue
+  "Baltic Fringe":   "#3cf07c",  // green
+  /*
+    Add your brother's cluster colors here:
+    "West African Sahel": "#ff6b35",
+  */
+};
+
+
+/*
+  ════════════════════════════════════════════════════════════
+  SECTION 3: MAP STYLING FUNCTIONS
+  These functions tell Leaflet how to color each country shape
+  ════════════════════════════════════════════════════════════
+*/
+
+/*
+  DEFAULT STYLE — applied to every country when the map first loads
+  Countries in culturalData get their cluster color
+  Countries not in culturalData get a dark default
+*/
+function getStyle(feature) {
+  // Each GeoJSON shape has a properties object with country metadata
+  // ISO_A3 is the standard 3-letter country code field in most GeoJSON files
+  const iso = feature.properties.ISO_A3 || feature.properties.iso_a3;
+  const data = culturalData[iso];
+
+  if (data) {
+    // Country is in our data — use cluster color
+    const color = clusterColors[data.cluster] || '#3a4560';
+    return {
+      fillColor: color,
+      weight: 0.8,       // border thickness in pixels
+      opacity: 0.7,      // border opacity
+      color: '#0a0c0f',  // border color (dark, matches background)
+      fillOpacity: 0.45  // fill opacity — semi-transparent so tiles show through
+    };
+  }
+
+  // Country is NOT in our data — dark gray default
+  return {
+    fillColor: '#1a2030',
+    weight: 0.8,
+    opacity: 0.6,
+    color: '#2a3550',
+    fillOpacity: 0.5
+  };
+}
+
+/*
+  HIGHLIGHT STYLE — applied when user hovers or clicks a country
+  Uses the cluster color but brighter and more opaque
+*/
+function highlightStyle(feature) {
+  const iso = feature.properties.ISO_A3 || feature.properties.iso_a3;
+  const data = culturalData[iso];
+  const color = data ? (clusterColors[data.cluster] || '#c8f03c') : '#c8f03c';
+  return {
+    fillColor: color,
+    weight: 1.5,
+    opacity: 1,
+    color: color,       // border matches fill when highlighted
+    fillOpacity: 0.75
+  };
+}
+
+
+/*
+  ════════════════════════════════════════════════════════════
+  SECTION 4: INTERACTION LOGIC
+  Handles hover effects, click events, and sidebar updates
+  ════════════════════════════════════════════════════════════
+*/
+
+let geojsonLayer;           // holds the full GeoJSON layer once loaded
+let selectedLayer = null;   // tracks the currently selected country layer
+let clickCount = 0;         // tracks how many countries have been clicked
+
+/*
+  onEachFeature is called by Leaflet once for every country shape.
+  This is where we attach hover and click behavior.
+  Think of it like a forEach loop over every row in your FIFA CSV —
+  for each country, set up its interactions.
+*/
+function onEachFeature(feature, layer) {
+  // Get country name from GeoJSON properties
+  const name = feature.properties.NAME || feature.properties.name || 'Unknown';
+  const iso  = feature.properties.ISO_A3 || feature.properties.iso_a3 || '—';
+  const data = culturalData[iso];
+
+  /*
+    TOOLTIP — the small label that appears when hovering
+    sticky: true = tooltip follows the mouse cursor
+  */
+  layer.bindTooltip(name, {
+    sticky: true,
+    offset: [10, 0],
+    className: '' // uses our .leaflet-tooltip CSS override
+  });
+
+  /*
+    EVENT LISTENERS — like addEventListener in JS or .on() in jQuery
+    These fire when the user interacts with a country shape
+  */
+  layer.on({
+
+    // MOUSEOVER — fires when cursor enters a country shape
+    mouseover: function(e) {
+      // Only highlight if this country isn't already selected (clicked)
+      if (selectedLayer !== layer) {
+        layer.setStyle(highlightStyle(feature));
+        layer.bringToFront(); // moves shape above neighboring countries visually
+      }
+    },
+
+    // MOUSEOUT — fires when cursor leaves a country shape
+    mouseout: function(e) {
+      // Only reset style if this country isn't selected
+      if (selectedLayer !== layer) {
+        geojsonLayer.resetStyle(layer); // resets to getStyle() output
+      }
+    },
+
+    // CLICK — fires when user clicks a country shape
+    click: function(e) {
+      // If another country was previously selected, reset its style
+      if (selectedLayer && selectedLayer !== layer) {
+        geojsonLayer.resetStyle(selectedLayer);
+      }
+
+      // Mark this country as selected
+      selectedLayer = layer;
+      layer.setStyle(highlightStyle(feature));
+      layer.bringToFront();
+
+      // Update counter in the sidebar footer
+      clickCount++;
+      document.getElementById('selected-count').textContent = clickCount;
+
+      // Populate the sidebar with this country's data
+      showSidebar(name, iso, data);
+    }
+  });
+}
+
+/*
+  showSidebar — builds the HTML content inside the sidebar panel
+  This runs every time a country is clicked.
+  name = country name string
+  iso  = 3-letter country code string
+  data = the object from culturalData, or undefined if not mapped
+*/
+function showSidebar(name, iso, data) {
+  const content = document.getElementById('sidebar-content');
+
+  // If country has no data in our dataset
+  if (!data) {
+    content.innerHTML = `
+      <div class="country-name">${name}</div>
+      <div class="country-code">${iso} — No data mapped</div>
+      <div class="info-block">
+        <div class="info-label">How to add data</div>
+        <div class="info-value" style="color:var(--muted);font-size:11px">
+          Add "${iso}" to the<br>
+          culturalData object<br>
+          in the JavaScript section.
+        </div>
+      </div>
+      <button class="reset-btn" onclick="resetSelection()">↩ Clear</button>
+    `;
+    return;
+  }
+
+  // Get this cluster's color for inline styling
+  const clusterColor = clusterColors[data.cluster] || '#c8f03c';
+
+  /*
+    Build the sidebar HTML as a template literal string.
+    This is basically string interpolation — like f-strings in Python.
+    ${variable} inserts the variable's value into the string.
+  */
+  content.innerHTML = `
+    <div class="country-name">${name}</div>
+    <div class="country-code">
+      ${iso} — <span style="color:${clusterColor}">${data.cluster}</span>
+    </div>
+
+    <div class="factors-section-label">// delineating factors</div>
+
+    <div class="factor-row">
+      <span class="factor-name">LANGUAGE</span>
+      <span class="factor-value">${data.language}</span>
+    </div>
+    <div class="factor-row">
+      <span class="factor-name">RELIGION</span>
+      <span class="factor-value">${data.religion}</span>
+    </div>
+    <div class="factor-row">
+      <span class="factor-name">GEOGRAPHY</span>
+      <span class="factor-value">${data.geography}</span>
+    </div>
+    <div class="factor-row">
+      <span class="factor-name">INSTITUTIONAL</span>
+      <span class="factor-value">${data.institutional}</span>
+    </div>
+    <div class="factor-row">
+      <span class="factor-name">GENETIC</span>
+      <span class="factor-value" style="font-size:10px">${data.genetic}</span>
+    </div>
+
+    <div class="factors-section-label" style="margin-top:8px">// cluster</div>
+    <div class="info-block">
+      <div class="tag-list">
+        <span class="tag accent">${data.cluster}</span>
+      </div>
+    </div>
+
+    <button class="reset-btn" onclick="resetSelection()">↩ Clear Selection</button>
+  `;
+}
+
+/*
+  resetSelection — clears the selected country and resets the sidebar
+  Called by the "Clear Selection" button in the sidebar
+*/
+function resetSelection() {
+  if (selectedLayer) {
+    geojsonLayer.resetStyle(selectedLayer);
+    selectedLayer = null;
+  }
+  document.getElementById('sidebar-content').innerHTML = `
+    <div class="empty-state">
+      <div class="icon">◎</div>
+      No region selected.<br>Click any country<br>on the map.
+    </div>
+  `;
+}
+
+
+/*
+  ════════════════════════════════════════════════════════════
+  SECTION 5: LOAD GEOJSON DATA
+  Fetches the country border shapes and adds them to the map
+
+  fetch() is like requests.get() in Python — it makes an HTTP
+  request to a URL and returns the response asynchronously.
+  .then() chains what happens after the data loads.
+
+  TO USE YOUR BROTHER'S CUSTOM GEOJSON:
+  Replace the URL below with the path to his file.
+  If the file is in the same folder: './data/regions.geojson'
+  If hosted on GitHub: the raw GitHub URL
+  ════════════════════════════════════════════════════════════
+*/
+fetch('https://raw.githubusercontent.com/datasets/geo-countries/master/data/countries.geojson')
+  .then(response => response.json()) // parse the response text as JSON
+  .then(data => {
+    /*
+      L.geoJSON creates a Leaflet layer from GeoJSON data
+      style: getStyle — applies our color function to each shape
+      onEachFeature: onEachFeature — attaches interactions to each shape
+    */
+    geojsonLayer = L.geoJSON(data, {
+      style: getStyle,
+      onEachFeature: onEachFeature
+    }).addTo(map); // .addTo(map) renders it on screen
+  })
+  .catch(error => {
+    /*
+      If fetch fails (no internet, CORS error, bad URL)
+      show an error message in the sidebar
+    */
+    console.error('GeoJSON load failed:', error);
+    document.getElementById('sidebar-content').innerHTML = `
+      <div class="empty-state">
+        <div class="icon">⚠</div>
+        Could not load map data.<br><br>
+        Make sure you have<br>internet access, or open<br>
+        via a local server<br>(VS Code Live Server).
+      </div>
+    `;
+  });
+
+
+/*
+  ════════════════════════════════════════════════════════════
+  SECTION 6: MAP LEGEND
+  Creates a color key in the bottom-left corner of the map
+  L.control() is Leaflet's way of adding UI elements to the map
+  ════════════════════════════════════════════════════════════
+*/
+const legend = L.control({ position: 'bottomleft' });
+
+legend.onAdd = function() {
+  // Create a plain div element for the legend content
+  const div = L.DomUtil.create('div');
+  div.style.cssText = `
+    background: #111318;
+    border: 1px solid #1e2330;
+    padding: 12px 16px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 10px;
+    letter-spacing: 1px;
+    color: #555d70;
+    line-height: 1.8;
+    max-width: 200px;
+  `;
+
+  /*
+    Build legend HTML by looping over clusterColors
+    Object.entries() = like .items() in Python — gives [key, value] pairs
+    .map() transforms each pair into an HTML string
+    .join('') concatenates them all without separator
+  */
+  div.innerHTML =
+    '<div style="letter-spacing:3px;margin-bottom:8px;color:#555d70">// CLUSTERS</div>' +
+    Object.entries(clusterColors)
+      .map(([name, color]) =>
+        `<div><span style="color:${color};margin-right:8px">■</span>${name}</div>`
+      )
+      .join('');
+
+  return div;
+};
+
+legend.addTo(map);
+
+/*
+  ════════════════════════════════════════════════════════════
+  END OF SCRIPT
+
+  WHAT TO CUSTOMIZE:
+  1. culturalData object → add/edit countries and factors
+  2. clusterColors object → change colors or add new clusters
+  3. showSidebar() function → add/remove factor rows displayed
+  4. fetch() URL → swap in your brother's GeoJSON file
+  5. map center/zoom → adjust starting view
+
+  NEXT STEP:
+  Follow the GitHub Pages SOP to host this publicly.
+  ════════════════════════════════════════════════════════════
+*/
+</script>
+</body>
+</html>
